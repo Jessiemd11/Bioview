@@ -8,3 +8,4 @@ from .device_status import DeviceStatusPanel
 from .text_dialog import TextDialog
 from .calibration_panel import CalibrationPanel
 from .calibration_probe_dialog import CalibrationProbeDialog
+from .voice_prompt import VoicePromptPanel

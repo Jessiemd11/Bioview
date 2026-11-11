@@ -13,8 +13,9 @@ event-loop iteration. Wall-clock timestamps taken in the handler then collapse
 to within a few milliseconds of each other. Hardware timestamps do not.
 """
 
-from datetime import datetime
+import ctypes
 import os
+import sys
 import time
 
 import qtawesome as qta
@@ -50,6 +51,9 @@ class AnnotateEventPanel(QGroupBox):
     # Warn in the log panel when Qt dispatched an event this late.
     LAG_WARN_S = 0.05
 
+    # A computed lag beyond this means the event timestamp is unusable.
+    MAX_LAG_S = 5.0
+
     ENCODING = 'utf-8-sig'  # BOM so Excel opens the log without mojibake
 
     def __init__(self, config, parent=None):
@@ -61,9 +65,9 @@ class AnnotateEventPanel(QGroupBox):
         self.start_time = None          # time.monotonic() at T=0
         self._output_stem = None        # <recording>.h5 path without extension
         self._log_file = None           # opened on the first mark; kept open: open() can block for ms
-        self._sidecar_file = None
-        self._hw_offset = None          # hw clock -> monotonic clock offset
+        self._hw_ref = None             # (hw_ms, monotonic_s) pair at the same instant
         self._last_press = {}           # key -> monotonic time of last accept
+        self._button_press = None       # (press_time, lag) of the pending button click
 
         layout = QHBoxLayout()
         self.annotation_box = QPlainTextEdit(self)
@@ -82,7 +86,7 @@ class AnnotateEventPanel(QGroupBox):
         # NOTE: clicked emits `checked: bool`. Connecting the slot directly
         # would pass False as `custom_text`. Wrap it.
         self.make_annotation_button.clicked.connect(
-            lambda: self.record_annotation()
+            lambda: self._on_button_clicked()
         )
         layout.addWidget(self.make_annotation_button)
 
@@ -103,7 +107,20 @@ class AnnotateEventPanel(QGroupBox):
         if event.type() == QEvent.Type.KeyPress:
             if self._handle_key_press(event):
                 return True  # consumed
+        elif event.type() == QEvent.Type.MouseButtonPress \
+                and obj is self.make_annotation_button \
+                and event.button() == Qt.MouseButton.LeftButton:
+            # clicked fires on release - remember when it was pressed
+            self._button_press = self._press_time(event)
         return super().eventFilter(obj, event)
+
+    def _on_button_clicked(self):
+        pending, self._button_press = self._button_press, None
+        if pending is None:  # activated from the keyboard: 'now' is right
+            self.record_annotation()
+        else:
+            press_time, lag = pending
+            self.record_annotation(press_time=press_time, lag=lag)
 
     def _handle_key_press(self, event):
         """Return True if the key was consumed as an event mark."""
@@ -135,11 +152,12 @@ class AnnotateEventPanel(QGroupBox):
 
         ``event.timestamp()`` is milliseconds on the platform's input clock
         (X server time on Linux, GetMessageTime on Windows). Its epoch is
-        unrelated to ``time.monotonic()``, so we calibrate an offset.
+        unrelated to ``time.monotonic()``, so it is mapped through
+        ``_hw_ref``, measured at T=0 by ``_calibrate_hw_clock()``.
 
-        Dispatch lag is always >= 0, therefore the SMALLEST observed
-        ``(receive_time - hw_time)`` across the session is the best estimate
-        of the true offset. We keep updating it downwards.
+        Where that can't be measured, the first event seeds it instead.
+        Dispatch lag is always >= 0, so any event that would land after its
+        own receive time shows the reference is too late - move it earlier.
 
         Returns (press_time_monotonic, dispatch_lag_seconds).
         """
@@ -149,14 +167,46 @@ class AnnotateEventPanel(QGroupBox):
         if not hw_ms:  # synthetic / injected events report 0
             return t_recv, 0.0
 
-        hw_s = hw_ms / 1000.0
-        delta = t_recv - hw_s
+        if self._hw_ref is None:
+            self._hw_ref = (hw_ms, t_recv)
 
-        if self._hw_offset is None or delta < self._hw_offset:
-            self._hw_offset = delta
+        ref_ms, ref_mono = self._hw_ref
+        # Signed difference on the 32-bit ms clock (wraps every ~49.7 days)
+        d_ms = ((hw_ms - ref_ms + 2**31) % 2**32) - 2**31
+        press_time = ref_mono + d_ms / 1000.0
 
-        press_time = hw_s + self._hw_offset
-        return press_time, max(0.0, t_recv - press_time)
+        if press_time > t_recv:
+            self._hw_ref = (ref_ms, ref_mono - (press_time - t_recv))
+            press_time = t_recv
+        elif t_recv - press_time > self.MAX_LAG_S:
+            # Not a stall this long - the timestamp isn't on the clock we
+            # calibrated against. Don't trust it.
+            return t_recv, 0.0
+
+        return press_time, t_recv - press_time
+
+    @staticmethod
+    def _calibrate_hw_clock():
+        """Pair the input-event clock with time.monotonic(), or None.
+
+        On Windows the event timestamp is GetTickCount(), which only ticks
+        every ~15.6 ms. Sampling right at a tick edge makes the pair accurate
+        to well under 1 ms instead of up to one tick.
+        """
+        if sys.platform != 'win32':
+            return None
+        try:
+            get_tick = ctypes.windll.kernel32.GetTickCount
+            get_tick.restype = ctypes.c_uint32
+            start = get_tick()
+            deadline = time.monotonic() + 0.05
+            while True:
+                tick = get_tick()
+                mono = time.monotonic()
+                if tick != start or mono > deadline:
+                    return tick, mono
+        except Exception:
+            return None
 
     # ------------------------------------------------------------------
     # Theme handling (unchanged)
@@ -175,17 +225,26 @@ class AnnotateEventPanel(QGroupBox):
     # Session lifecycle
     # ------------------------------------------------------------------
     def set_start_time(self):
-        """Define T=0. No files are created here - see _open_files()."""
+        """Define a provisional T=0. No files are created here - see _open_files().
+
+        When a receiver reports its first sample, set_data_start_time() moves
+        T=0 onto it; this value only stands if none does (e.g. BIOPAC only).
+        """
         self._close_files()
         self._output_stem = None
         self.start_time = time.monotonic()
-        self._hw_offset = None
+        self._hw_ref = self._calibrate_hw_clock()
         self._last_press.clear()
+        self._button_press = None
+
+    def set_data_start_time(self, first_sample_time):
+        """Align T=0 with the first sample in the data file (monotonic s)."""
+        self.start_time = first_sample_time
 
     def set_output_path(self, data_path):
-        """Name the annotation files after this recording's data file.
+        """Name the annotation file after this recording's data file.
 
-        The .log / _marks.csv take the .h5's stem so the pair always shares a
+        The .log takes the .h5's stem so the pair always shares a
         number. Deriving it independently (get_unique_path on the .log) would
         drift out of step with the .h5 as soon as a recording without any
         annotation leaves no .log behind.
@@ -193,8 +252,8 @@ class AnnotateEventPanel(QGroupBox):
         self._output_stem = os.path.splitext(str(data_path))[0]
 
     def _open_files(self):
-        """Create and open the annotation files. Called on the first mark only,
-        so a recording without annotations leaves no .log / .csv behind."""
+        """Create and open the annotation file. Called on the first mark only,
+        so a recording without annotations leaves no .log behind."""
         self._close_files()
         if self._output_stem is not None:
             self.log_path = self._output_stem + '.log'
@@ -205,18 +264,6 @@ class AnnotateEventPanel(QGroupBox):
             self._log_file = open(
                 self.log_path, 'a', encoding=self.ENCODING, newline=''
             )
-            sidecar_path = os.path.splitext(self.log_path)[0] + '_marks.csv'
-            new_sidecar = not os.path.exists(sidecar_path) \
-                or os.path.getsize(sidecar_path) == 0
-            self._sidecar_file = open(
-                sidecar_path, 'a', encoding=self.ENCODING, newline=''
-            )
-            if new_sidecar:
-                self._sidecar_file.write(
-                    'elapsed_s,press_monotonic_s,dispatch_lag_ms,'
-                    'wall_clock_iso,label\n'
-                )
-                self._sidecar_file.flush()
         except Exception as e:
             self.logEvent.emit('error', f'Could not open annotation log: {e}')
             return
@@ -226,15 +273,13 @@ class AnnotateEventPanel(QGroupBox):
         )
 
     def _close_files(self):
-        for handle in (self._log_file, self._sidecar_file):
-            if handle is not None:
-                try:
-                    handle.flush()
-                    handle.close()
-                except Exception:
-                    pass
+        if self._log_file is not None:
+            try:
+                self._log_file.flush()
+                self._log_file.close()
+            except Exception:
+                pass
         self._log_file = None
-        self._sidecar_file = None
 
     def shutdown(self):
         """Call from MainWindow.stop_recording() / closeEvent()."""
@@ -249,8 +294,8 @@ class AnnotateEventPanel(QGroupBox):
     def record_annotation(self, custom_text=None, press_time=None, lag=0.0):
         """Write one event mark.
 
-        press_time -- monotonic time of the physical press. Omitted for
-                      button clicks, where 'now' is correct by definition.
+        press_time -- monotonic time the event really happened (key/button
+                      press, prompt onset). Omitted, 'now' is used.
         lag        -- how late Qt dispatched the event, for diagnostics.
         """
         try:
@@ -278,18 +323,9 @@ class AnnotateEventPanel(QGroupBox):
                 if self._log_file is None:
                     return
 
-            # Primary log: format unchanged, so existing parsers still work.
+            # Format unchanged, so existing parsers still work.
             self._log_file.write(f'{time_str} - {annotation}\n')
             self._log_file.flush()
-
-            if self._sidecar_file is not None:
-                self._sidecar_file.write(
-                    f'{"" if elapsed is None else f"{elapsed:.6f}"},'
-                    f'{press_time:.6f},{lag * 1000:.1f},'
-                    f'{datetime.now().isoformat(timespec="milliseconds")},'
-                    f'"{annotation}"\n'
-                )
-                self._sidecar_file.flush()
 
             if not custom_text:
                 self.annotation_box.clear()

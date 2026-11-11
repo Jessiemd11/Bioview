@@ -10,10 +10,10 @@ from PyQt6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSta
 from PyQt6.QtGui import QIcon, QGuiApplication
 from PyQt6.QtCore import QMutex, Qt, QTimer
 
-from bioview.components import UsrpDeviceConfigPanel, LogDisplayPanel, ExperimentSettingsPanel, PlotGrid, AppControlPanel, AnnotateEventPanel, DeviceStatusPanel, TextDialog, CalibrationPanel, CalibrationProbeDialog
+from bioview.components import UsrpDeviceConfigPanel, LogDisplayPanel, ExperimentSettingsPanel, PlotGrid, AppControlPanel, AnnotateEventPanel, DeviceStatusPanel, TextDialog, CalibrationPanel, CalibrationProbeDialog, VoicePromptPanel
 from bioview.types import ConnectionStatus, RunningStatus, UsrpConfiguration, ExperimentConfiguration
 from bioview.usrp import UsrpController, UsrpReceiver, UsrpTransmitter, CalibrationTransmitWorker
-from bioview.common import SaveWorker, DisplayWorker, InstructionsWorker, CalibrationAnalyzer, write_calibration_result
+from bioview.common import SaveWorker, DisplayWorker, InstructionsWorker, CalibrationAnalyzer, write_calibration_result, write_calibration_signals, play_voice_prompt, stop_voice_prompt
 from bioview.biopac import BiopacController
 from bioview.utils import get_channel_map, boost_process
 
@@ -186,6 +186,10 @@ class Viewer(QMainWindow):
         self.meta_panels.addWidget(self.calibration_panel, stretch=0)
         self.calibration_panel.calibrationEnabled.connect(self.update_calibration_state)
 
+        # Voice Prompt Panel - played once when normal recording begins
+        self.voice_prompt_panel = VoicePromptPanel(self.exp_config.get_param('prompt_dir'))
+        self.meta_panels.addWidget(self.voice_prompt_panel, stretch=0)
+
         # Status Panel - Experiment Log goes here
         self.logger = logging.getLogger(__name__)
         self.logger.setLevel(logging.INFO)
@@ -274,8 +278,9 @@ class Viewer(QMainWindow):
             self.exp_config.data_mapping[label] = self.source_counter
             self.source_counter += 1
              
-    def _connect_logging(self): 
+    def _connect_logging(self):
         self.plot_grid.logEvent.connect(self.log_display_panel.log_message)
+        self.voice_prompt_panel.logEvent.connect(self.log_display_panel.log_message)
         for idx, panel in enumerate(self.usrp_config_panel): 
             panel.logEvent.connect(self.log_display_panel.log_message)
         
@@ -326,6 +331,14 @@ class Viewer(QMainWindow):
         self.calibration_results = {}
         self._cal_phase = None
 
+        # Check the voice prompt now rather than only once it is due to play
+        # (after the start calibration, if enabled)
+        self.voice_prompt_panel.stop_preview()
+        if self.voice_prompt_panel.is_enabled():
+            path = self.voice_prompt_panel.selected_path()
+            if path is None or not os.path.isfile(path):
+                self.log_display_panel.log_message('warning', f'Voice prompt file not found: {path}')
+
         # Start receiving threads
         for idx, cfg in enumerate(self.usrp_config):
             self.usrp_rx_thread[idx] = UsrpReceiver(
@@ -336,6 +349,10 @@ class Viewer(QMainWindow):
                 running = self.running_status.value
             )
             self.usrp_rx_thread[idx].logEvent.connect(self.log_display_panel.log_message)
+            if idx == 0:
+                # Annotation T=0 = first sample in the file. Devices start on a
+                # shared timed command, so the first one speaks for all.
+                self.usrp_rx_thread[idx].streamStarted.connect(self.annotate_event_panel.set_data_start_time)
             self.usrp_rx_thread[idx].start()
 
         # Start display thread
@@ -411,6 +428,26 @@ class Viewer(QMainWindow):
             )
             self.usrp_tx_thread[idx].logEvent.connect(self.log_display_panel.log_message)
             self.usrp_tx_thread[idx].start()
+
+        # Normal recording begins here - straight from start_recording, or
+        # once the start calibration episode is done
+        self._play_voice_prompt()
+
+    def _play_voice_prompt(self):
+        if not self.voice_prompt_panel.is_enabled():
+            return
+        path = self.voice_prompt_panel.selected_path()
+        if path is None or not os.path.isfile(path):
+            return   # already warned in start_recording
+        try:
+            onset = play_voice_prompt(path)
+        except Exception as e:
+            self.log_display_panel.log_message('error', f'Could not play voice prompt: {e}')
+            return
+        name = os.path.basename(path)
+        self.log_display_panel.log_message('info', f'Voice prompt: {name}')
+        # Timestamp the prompt onset against T=0 in the annotation files
+        self.annotate_event_panel.record_annotation(custom_text=f'Voice prompt: {name}', press_time=onset)
 
     def _begin_calibration_episode(self, phase):
         # Guards against a Stop click landing in the 0.2s settle window
@@ -533,6 +570,10 @@ class Viewer(QMainWindow):
         self._cal_end_sample = None
 
     def stop_recording(self):
+        # Cut a still-playing prompt off rather than letting it run over the
+        # end calibration episode
+        stop_voice_prompt()
+
         if self.calibration_enabled and self.running_status == RunningStatus.RUNNING:
             # Stop normal Tx only - Rx/Save/Display keep running for the
             # end-of-recording calibration episode, which shares this same file.
@@ -560,6 +601,7 @@ class Viewer(QMainWindow):
                 rx_thread.wait()
 
         # Stop instruction
+        stop_voice_prompt()
         if self.instructions_thread is not None:
             self.instructions_thread.stop()
 
@@ -594,18 +636,39 @@ class Viewer(QMainWindow):
         start_view = start_analyzer.probe_view_sample() if start_analyzer is not None else {}
         end_view = end_analyzer.probe_view_sample() if end_analyzer is not None else {}
 
-        self._calibration_probe_dialog = CalibrationProbeDialog(start_view, end_view, parent=self)
-        self._calibration_probe_dialog.show()
+        dialog = CalibrationProbeDialog(start_view, end_view, parent=self)
+        self._calibration_probe_dialog = dialog
+        dialog.show()
 
+        out_path = None
         try:
             out_path = write_calibration_result(self.exp_config, self.usrp_config, self.calibration_results)
             self.log_display_panel.log_message('debug', f'Calibration results saved to {out_path}')
         except Exception as e:
             self.log_display_panel.log_message('error', f'Failed to save calibration results: {e}')
 
+        if out_path is not None:
+            # Siblings of the JSON, so they share its _N suffix
+            stem = os.path.splitext(out_path)[0]
+            try:
+                sig_path = write_calibration_signals(self.calibration_analyzers, f'{stem}.h5')
+                self.log_display_panel.log_message('debug', f'Calibration signals saved to {sig_path}')
+            except Exception as e:
+                self.log_display_panel.log_message('error', f'Failed to save calibration signals: {e}')
+
+            # Grab once the dialog has been laid out
+            QTimer.singleShot(0, lambda: self._save_calibration_plot(dialog, f'{stem}_probe.png'))
+
         # Consume the results so a later _finish_stop_recording (e.g. from
         # closeEvent) doesn't write a duplicate _calibration_2.json.
         self.calibration_results = {}
+
+    def _save_calibration_plot(self, dialog, path):
+        try:
+            dialog.save_image(path)
+            self.log_display_panel.log_message('debug', f'Calibration plot saved to {path}')
+        except Exception as e:
+            self.log_display_panel.log_message('error', f'Failed to save calibration plot: {e}')
 
     def update_calibration_state(self, flag):
         self.calibration_enabled = flag
@@ -618,6 +681,7 @@ class Viewer(QMainWindow):
         self.app_control_panel.update_button_states(self.connection_status, self.running_status)
         self.experiment_settings_panel.update_button_states(self.connection_status, self.running_status)
         self.calibration_panel.update_button_states(self.connection_status, self.running_status)
+        self.voice_prompt_panel.update_button_states(self.connection_status, self.running_status)
     
     def on_usrp_init_success(self, usrp, tx_streamer, rx_streamer, idx=0):
         self.usrps[idx] = usrp

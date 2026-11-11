@@ -12,8 +12,9 @@ Bioview setup for NCS
   - 分析器會在整段串流中自動找出 burst 的位置(Rx 緩衝造成的延遲每次不同),不需手動對齊。
   - 每個時段先送 100 ms 的未調變載波,確保每個 burst 前都有穩定的載波參考。
   - 視窗顯示每個通道中相關係數最高的 burst;曲線超出範圍時自動縮放並在標題註明,沒有可用 burst 的通道會明確標示。
-- **Annotation**:文字檔(`.log`)與 `_marks.csv` 只在**第一筆標註**時才建立;沒有標註的錄製不會留下這兩個檔案。
-  檔名沿用該次錄製 `.h5` 的名稱(例如 `example_2.h5` → `example_2.log`、`example_2_marks.csv`)。
+- **Annotation**:文字檔(`.log`)只在**第一筆標註**時才建立;沒有標註的錄製不會留下 `.log`。
+  檔名沿用該次錄製 `.h5` 的名稱(例如 `example_2.h5` → `example_2.log`)。
+  時間 0 為 `.h5` 第一個 sample;按鍵、Mark Event 按鈕都用 OS 記錄的按下時間(不受 GUI 卡頓影響),voice prompt 用開始播放的時間。
 
 ## 在新電腦上安裝(Windows 10/11)
 

@@ -137,6 +137,8 @@ class ExperimentConfiguration():
         # higher rate (>= 40 kHz for the 2 kHz triangle probe) than is worth
         # saving to disk, so the saved stream is decimated further from it
         self.cal_ds = kwargs.get('cal_ds', 20)
+        # Folder listed in the Voice Prompt drop-down (None -> bioview/assets/prompts)
+        self.prompt_dir = kwargs.get('prompt_dir', None)
 
         # USRP-Specific Configuration Variables
         self.if_filter_bw = kwargs.get('if_filter_bw', BASE_USRP_CONFIG['if_filter_bw'])

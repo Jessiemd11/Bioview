@@ -14,6 +14,7 @@ faulthandler.enable(open('crash.log', 'w'), all_threads=True)
 exp_config = ExperimentConfiguration(
     save_dir = str(Path.home() / 'Downloads'),   # folder for saved files (change as needed)
     file_name = 'example',
+    prompt_dir = str(Path.home() / 'Downloads' / 'voice_prompts'),   # Voice Prompt drop-down folder (see scripts/generate_voice_prompt.py)
     save_ds = 100,                  # saved file rate: samp_rate / save_ds
     disp_ds = 10,                   # display rate: samp_rate / (save_ds * disp_ds)
     cal_ds = 20,                    # calibration analysis rate: samp_rate / cal_ds (not saved)

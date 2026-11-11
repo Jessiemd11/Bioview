@@ -9,6 +9,8 @@ from bioview.types import UsrpConfiguration
 
 class ReceiveWorker(QThread):
     logEvent = pyqtSignal(str, str)
+    # time.monotonic() at which the first recorded sample was taken
+    streamStarted = pyqtSignal(float)
 
     def __init__(self, 
                  usrp, 
@@ -59,7 +61,12 @@ class ReceiveWorker(QThread):
         
         # When using multiple devices, we need to set stream_now to False to align time edges of packets  
         stream_cmd.stream_now = False
-        stream_cmd.time_spec = uhd.types.TimeSpec(self.usrp.get_time_now().get_real_secs() + INIT_DELAY)
+        # Pair device time with host time, to place the first sample on the
+        # host clock (annotation T=0). Midpoint of the bracketing reads.
+        host_before = time.monotonic()
+        dev_ref = self.usrp.get_time_now().get_real_secs()
+        host_ref = (host_before + time.monotonic()) / 2
+        stream_cmd.time_spec = uhd.types.TimeSpec(dev_ref + INIT_DELAY)
         start_secs = stream_cmd.time_spec.get_real_secs()
         self.rx_streamer.issue_stream_cmd(stream_cmd)
         
@@ -81,6 +88,7 @@ class ReceiveWorker(QThread):
         rate = self.usrp.get_rx_rate()
         fs_int = int(round(rate))
         next_n = None   # device sample index expected at the start of the next buffer
+        start_reported = False
 
         while self.running:
             # Check for updated parameters 
@@ -163,6 +171,9 @@ class ReceiveWorker(QThread):
                     self.logEvent.emit('warning', f'Rx dropped {gap} samples ({gap / rate * 1e3:.1f} ms) at device time {first_n / rate:.3f} s')
                 gap = max(gap, 0)
                 next_n = first_n + num_rx_samps
+                if not start_reported:
+                    self.streamStarted.emit(host_ref + (ts.get_real_secs() - dev_ref))
+                    start_reported = True
                 try:
                     self.rx_queue.put((rx_data, first_n, gap))
                     self.total_samps_received += num_rx_samps

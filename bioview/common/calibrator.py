@@ -3,6 +3,7 @@ import datetime
 from collections import deque
 from pathlib import Path
 
+import h5py
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
@@ -659,6 +660,13 @@ class CalibrationAnalyzer:
                 for b in self.bursts])
         return out
 
+    def stream_array(self):
+        '''Whole episode as fed in (calibration rate, before the stage-2
+        decimation to save_ds) - (num_channels, n, 2), or None if empty.'''
+        if not self._replay:
+            return None
+        return np.concatenate([p['data'] for p in self._replay], axis=1)
+
     # ------------------------------------------------------------- CVI / LUT
     def _bursts_for_label(self, label):
         ''' (rec, metrics) pairs where `label`'s own Tx was confirmed active
@@ -909,4 +917,18 @@ def write_calibration_result(exp_config, usrp_config, phase_channels):
     with open(out_path, 'w') as f:
         json.dump(_jsonable(doc), f, indent=2)
 
+    return str(out_path)
+
+
+def write_calibration_signals(analyzers, out_path):
+    '''
+    Save each calibration episode's calibration-rate signal to out_path, one
+    (num_channels, n, 2) dataset per phase ('start' / 'end'). Rates, mapping
+    and the rest of the settings are in the matching _calibration.json.
+    '''
+    with h5py.File(out_path, 'w') as f:
+        for phase, analyzer in analyzers.items():
+            data = analyzer.stream_array() if analyzer is not None else None
+            if data is not None:
+                f.create_dataset(phase, data=data)
     return str(out_path)

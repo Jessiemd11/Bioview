@@ -73,3 +73,6 @@ class CalibrationProbeDialog(QDialog):
                 layout.addWidget(widget, row, col)
 
         self.setLayout(layout)
+
+    def save_image(self, path):
+        self.grab().save(path)
