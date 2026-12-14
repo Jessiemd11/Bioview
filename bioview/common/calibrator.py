@@ -40,10 +40,13 @@ STORE_ALL_FIRST_N = 60     # keep every burst for the first N
 STORE_EVERY_N = 10         # afterwards keep every Nth burst
 
 # CVI grid search (paper Sec. IV-B): translation magnitude/phase steps and the
-# search-segment length (a short, well-within-burst window of samples).
+# search-window duration. r is in units of the burst's pre-burst carrier
+# amplitude |h_ref|, so the search is independent of Rx gain; grid [0.1, 1].
+# The window is defined in time - one full triangle period, so it always
+# covers both the rise and fall of the asymmetric probe at any save_rate.
 CVI_R_STEPS = np.linspace(0.1, 1.0, 10)
 CVI_THETA_STEPS = np.linspace(0, 2 * np.pi, 100, endpoint=False)
-CVI_SEARCH_LEN = 100
+CVI_SEARCH_S = 1.0 / TRI_FREQ_HZ
 
 _QUALITY_RANK = {ChannelQualityStatus.GOOD: 0,
                  ChannelQualityStatus.MARGINAL: 1,
@@ -110,6 +113,7 @@ class CalibrationAnalyzer:
             amplitude=TRI_AMP, rise_frac=TRI_RISE_FRAC,
         )
         self.burst_len = max(1, int(round(NUM_TRIANGLES / TRI_FREQ_HZ * self.save_rate)))
+        self.cvi_seg_len = min(self.burst_len, max(2, int(round(CVI_SEARCH_S * self.save_rate))))
         self.pad = max(1, int(round(MAX_LAG_S * self.save_rate)))
         # Off-segment exclusion around each burst: latency + filter transient.
         self.guard = self.pad + int(np.ceil(self.save_rate * 5.0 / self.if_filter_bw))
@@ -691,24 +695,34 @@ class CalibrationAnalyzer:
         return rx[lo:lo + n]
 
     def compute_cvi(self, label):
-        '''Paper Sec. IV-B: grid search over a complex translation r*e^(j*theta)
-        that maximizes NCC between the corrected Rx magnitude and the Tx
-        reference, evaluated on a short (<=100 sample) window near the start
-        of each stored burst for this label. Averaged (circular mean for
-        theta) across every stored burst for robustness against a single
-        noisy burst - this is the value written to the saved calibration
-        JSON, independent of whichever burst the probe-view dialog happens
-        to display.
+        '''Paper Sec. IV-B: grid search over a complex translation
+        r*|h_ref|*e^(j*theta) that maximizes NCC between the corrected Rx
+        magnitude and the Tx reference.
+
+        - r is normalized to each burst's carrier amplitude |h_ref| (the
+          pre-burst mean measured in _probe_metrics; falls back to the
+          channel's gate-off h_ref), searched over CVI_R_STEPS = [0.1, 1], so
+          the search does not depend on Rx gain / absolute signal level.
+        - The search window is CVI_SEARCH_S (one full triangle period) from
+          the lag-aligned burst start, converted to samples at save_rate
+          (self.cvi_seg_len), so it covers both ramps at any sampling rate.
+
+        Averaged (circular mean for theta) across every stored burst for this
+        label. shift_re/shift_im give the mean *absolute* translation, directly
+        usable as |y + shift| on the raw data.
+
+        Intended to run offline (after recording stops) - see
+        app._compute_calibration_corrections.
 
         The probe is asymmetric (TRI_RISE_FRAC), so the NCC sign is meaningful:
         the search maximizes the *signed* NCC, i.e. picks the translation that
         also restores the probe's polarity if the raw magnitude is flipped.
         raw_ncc / flipped report the untranslated polarity, corrected whether
         the chosen translation ends up positively correlated.'''
-        L = self.burst_len
-        seg_len = min(CVI_SEARCH_LEN, L)
+        seg_len = self.cvi_seg_len
+        unit_shifts = np.exp(1j * CVI_THETA_STEPS)
 
-        rs, thetas, nccs, raw_nccs = [], [], [], []
+        rs, thetas, nccs, raw_nccs, scales, abs_shifts = [], [], [], [], [], []
         for rec, metrics in self._bursts_for_label(label):
             z = self._aligned_rx(rec, metrics, label, seg_len)
             if z is None:
@@ -717,13 +731,22 @@ class CalibrationAnalyzer:
             tri = rec['tx_wave'][self.pad:self.pad + seg_len].astype(np.float64)
             if tri.std() < _EPS or np.abs(z).std() < _EPS:
                 continue
+
+            # |h_ref|: pre-burst carrier for this burst, else the channel's gate-off mean
+            m = metrics.get(label)
+            h_scale = float(m['h_amp']) if m is not None else 0.0
+            if not np.isfinite(h_scale) or h_scale < _EPS:
+                st = self.stats.get(label)
+                h_scale = float(abs(st['sum_off'] / st['n_off'])) if st and st['n_off'] else 0.0
+            if h_scale < _EPS:
+                continue
+
             raw_ncc = float(np.corrcoef(np.abs(z), tri)[0, 1])
 
             best = None
             for r in CVI_R_STEPS:
-                shifts = r * np.exp(1j * CVI_THETA_STEPS)
-                for theta, shift in zip(CVI_THETA_STEPS, shifts):
-                    mag = np.abs(z + shift)
+                for theta, u in zip(CVI_THETA_STEPS, unit_shifts):
+                    mag = np.abs(z + r * h_scale * u)
                     if mag.std() < _EPS:
                         continue
                     ncc = float(np.corrcoef(mag, tri)[0, 1])
@@ -734,14 +757,20 @@ class CalibrationAnalyzer:
                 thetas.append(best[1])
                 nccs.append(best[2])
                 raw_nccs.append(raw_ncc)
+                scales.append(h_scale)
+                abs_shifts.append(best[0] * h_scale * np.exp(1j * best[1]))
 
         if not rs:
             return None
         theta_mean = float(np.angle(np.mean(np.exp(1j * np.asarray(thetas))))) % (2 * np.pi)
         ncc_mean = float(np.mean(nccs))
         raw_ncc_mean = float(np.mean(raw_nccs))
+        shift_mean = complex(np.mean(abs_shifts))
         return dict(r=float(np.mean(rs)), theta=theta_mean, ncc=ncc_mean, n_bursts=len(rs),
-                    raw_ncc=raw_ncc_mean, flipped=raw_ncc_mean < 0, corrected=ncc_mean > 0)
+                    raw_ncc=raw_ncc_mean, flipped=raw_ncc_mean < 0, corrected=ncc_mean > 0,
+                    r_units='h_ref', h_scale=float(np.mean(scales)),
+                    shift_re=float(shift_mean.real), shift_im=float(shift_mean.imag),
+                    search_s=float(CVI_SEARCH_S), search_samples=int(seg_len))
 
     def compute_lut(self, label):
         '''Paper Eq. 10: PCHIP mapping from distorted Rx magnitude to the
@@ -906,7 +935,7 @@ def write_calibration_result(exp_config, usrp_config, phase_channels):
                 for label in labels}
 
     doc = dict(
-        schema_version=4,
+        schema_version=5,
         generator='bioview.common.calibrator',
         timestamp_iso=datetime.datetime.now().isoformat(),
         presettings=presettings,

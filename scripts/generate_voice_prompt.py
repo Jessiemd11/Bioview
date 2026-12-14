@@ -1,13 +1,13 @@
 '''
 Generate a timed counting voice prompt for BioView's Voice Prompt panel:
 
-    0 s 開始, 10 s 一, 20 s 二 ... 100 s 十, then 結束 right after 十
+    0 s 預備, 5 s 一, 15 s 二 ... 95 s 十, 105 s 結束
 
 Speech comes from the Windows built-in zh-TW voice (System.Speech, offline),
 so no extra Python packages are needed beyond numpy. Each word's leading
 silence is trimmed so its onset lands exactly on its time mark.
 
-    python scripts/generate_voice_prompt.py [--interval 10] [--count 10] [--out path.wav]
+    python scripts/generate_voice_prompt.py [--lead 5] [--interval 10] [--count 10] [--out path.wav]
 '''
 import os
 import wave
@@ -20,7 +20,6 @@ import numpy as np
 
 RATE_HZ = 22050
 DIGITS = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十']
-END_GAP_S = 0.3        # pause between 十 and 結束
 TAIL_S = 1.0           # silence after the last word
 SILENCE_LEVEL = 300    # int16 amplitude treated as silence when trimming
 
@@ -76,13 +75,14 @@ def build(words_at, out_path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--lead', type=float, default=5.0, help='seconds from 預備 to 一')
     parser.add_argument('--interval', type=float, default=10.0, help='seconds between counts')
     parser.add_argument('--count', type=int, default=10, choices=range(1, len(DIGITS) + 1), help='number of counts')
     parser.add_argument('--out', type=Path,
                         default=Path.home() / 'Downloads' / 'voice_prompts' / 'count_10x10s_zh.wav')
     args = parser.parse_args()
 
-    words = ['開始'] + DIGITS[:args.count] + ['結束']
+    words = ['預備'] + DIGITS[:args.count] + ['結束']
     with tempfile.TemporaryDirectory() as tmp:
         clips = []
         for i, word in enumerate(words):
@@ -90,10 +90,8 @@ def main():
             synthesize(word, path)
             clips.append(load_trimmed(path))
 
-    # 開始 at 0, counts every `interval`, 結束 straight after the last count
-    words_at = [(k * args.interval, clip) for k, clip in enumerate(clips[:-1])]
-    last_t, last_clip = words_at[-1]
-    words_at.append((last_t + len(last_clip) / RATE_HZ + END_GAP_S, clips[-1]))
+    # 預備 at 0, 一 at `lead`, then every `interval`; 結束 one interval after the last count
+    words_at = [(0.0, clips[0])] + [(args.lead + k * args.interval, clip) for k, clip in enumerate(clips[1:])]
 
     duration = build(words_at, args.out)
     for word, (t, _) in zip(words, words_at):

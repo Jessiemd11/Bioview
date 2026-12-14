@@ -7,6 +7,11 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from bioview.constants import INIT_DELAY, SETTLING_TIME, SAVE_BUFFER_SIZE
 from bioview.types import UsrpConfiguration
 
+# Diagnostics: a drop is attributed to an Rx-thread stall longer than
+# STALL_REPORT_S that ended within STALL_WINDOW_S before it
+STALL_REPORT_S = 0.05
+STALL_WINDOW_S = 2.0
+
 class ReceiveWorker(QThread):
     logEvent = pyqtSignal(str, str)
     # time.monotonic() at which the first recorded sample was taken
@@ -86,9 +91,16 @@ class ReceiveWorker(QThread):
         num_rx_dropped = 0
         
         rate = self.usrp.get_rx_rate()
-        fs_int = int(round(rate))
-        next_n = None   # device sample index expected at the start of the next buffer
+        # Device time of the first recorded sample (plain numbers, not a
+        # reference to rx_metadata.time_spec, which recv() overwrites)
+        ts0_full, ts0_frac = None, None
+        next_n = None   # sample index (from ts0) expected at the start of the next buffer
         start_reported = False
+        # Diagnostics only: longest recent host-side time spent between recv()
+        # calls (i.e. this thread not reading the device), and when it ended
+        last_recv_return = None
+        max_stall_s = 0.0
+        max_stall_at = 0.0
 
         while self.running:
             # Check for updated parameters 
@@ -99,12 +111,19 @@ class ReceiveWorker(QThread):
                 self.logEvent.emit('debug', f'Rx gain updated to {curr_rx_gain}. Current {self.rx_gain}')
                 self.rx_gain = curr_rx_gain
             
+            recv_call = time.monotonic()
+            if last_recv_return is not None:
+                stall_s = recv_call - last_recv_return
+                if stall_s >= max_stall_s or recv_call - max_stall_at > STALL_WINDOW_S:
+                    max_stall_s, max_stall_at = stall_s, recv_call
             try:
                 # Receive samples
                 num_rx_samps = self.rx_streamer.recv(recv_buffer, rx_metadata, timeout)
             except RuntimeError as ex:
                 self.logEvent.emit('error', f'Receiver Runtime Eror: {ex}')
                 continue
+            finally:
+                last_recv_return = time.monotonic()
 
             if not started:
                 if num_rx_samps == 0:
@@ -165,10 +184,25 @@ class ReceiveWorker(QThread):
                 # Detect dropped samples (overflow) from the timestamps, so the
                 # SaveWorker can keep its downconversion phase on device time
                 ts = rx_metadata.time_spec
-                first_n = ts.get_full_secs() * fs_int + int(round(ts.get_frac_secs() * rate))
+                # Index relative to the first recorded buffer, not absolute
+                # device time: the stream starts on an arbitrary clock tick,
+                # so round(abs_time * rate) has a constant fractional part
+                # (e.g. x.5) that float noise rounds either way - a false
+                # "dropped 1 samples" plus a bogus phase step in the
+                # SaveWorker. A difference of two sample times is a whole
+                # number of samples, so its rounding is unambiguous.
+                if ts0_full is None:
+                    ts0_full, ts0_frac = ts.get_full_secs(), ts.get_frac_secs()
+                d_secs = (ts.get_full_secs() - ts0_full) + (ts.get_frac_secs() - ts0_frac)
+                first_n = int(round(d_secs * rate))
                 gap = 0 if next_n is None else first_n - next_n
                 if gap > 0:
-                    self.logEvent.emit('warning', f'Rx dropped {gap} samples ({gap / rate * 1e3:.1f} ms) at device time {first_n / rate:.3f} s')
+                    # A long stall before the drop = this thread was starved
+                    # (GIL / CPU); none = USB / UHD side
+                    recent = time.monotonic() - max_stall_at < STALL_WINDOW_S
+                    stall_str = f' (Rx thread stalled {max_stall_s * 1e3:.0f} ms before)' if recent and max_stall_s > STALL_REPORT_S else ''
+                    self.logEvent.emit('warning', f'Rx dropped {gap} samples ({gap / rate * 1e3:.1f} ms) at device time {ts.get_real_secs():.3f} s{stall_str}')
+                    max_stall_s = 0.0
                 gap = max(gap, 0)
                 next_n = first_n + num_rx_samps
                 if not start_reported:

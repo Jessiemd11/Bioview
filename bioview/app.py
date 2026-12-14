@@ -8,12 +8,12 @@ import logging
 
 from PyQt6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QStatusBar
 from PyQt6.QtGui import QIcon, QGuiApplication
-from PyQt6.QtCore import QMutex, Qt, QTimer
+from PyQt6.QtCore import QMutex, Qt, QTimer, QThread
 
 from bioview.components import UsrpDeviceConfigPanel, LogDisplayPanel, ExperimentSettingsPanel, PlotGrid, AppControlPanel, AnnotateEventPanel, DeviceStatusPanel, TextDialog, CalibrationPanel, CalibrationProbeDialog, VoicePromptPanel
 from bioview.types import ConnectionStatus, RunningStatus, UsrpConfiguration, ExperimentConfiguration
 from bioview.usrp import UsrpController, UsrpReceiver, UsrpTransmitter, CalibrationTransmitWorker
-from bioview.common import SaveWorker, DisplayWorker, InstructionsWorker, CalibrationAnalyzer, write_calibration_result, write_calibration_signals, play_voice_prompt, stop_voice_prompt
+from bioview.common import SaveWorker, DisplayWorker, InstructionsWorker, CalibrationAnalyzer, write_calibration_result, write_calibration_signals, prepare_voice_prompt, play_voice_prompt, stop_voice_prompt
 from bioview.biopac import BiopacController
 from bioview.utils import get_channel_map, boost_process
 
@@ -53,7 +53,8 @@ class Viewer(QMainWindow):
         ### Track state 
         self.connection_status = ConnectionStatus.DISCONNECTED
         self.running_status = RunningStatus.NOINIT
-        self.saving_status = False 
+        self.saving_status = False
+        self._recording_saving = False      # saving_status snapshot at recording start
         
         ### Track instruction
         if exp_config.get_param('instruction_type') is None:
@@ -107,7 +108,7 @@ class Viewer(QMainWindow):
         self.calibration_enabled = False
         self.usrp_cal_tx_thread = [None] * len(self.usrp_config)
         self.calibration_analyzers = {}     # phase ('start'/'end') -> CalibrationAnalyzer
-        self.calibration_results = {}       # phase -> {label: {...result, cvi, lut}}
+        self.calibration_results = {}       # phase -> {label: {...result, cvi, lut}}; cvi/lut added after recording stops
         self._cal_phase = None              # phase currently in progress, or None
         self._cal_tx_finished_count = 0
         self._cal_start_sample = None       # raw-sample window fed to the analyzer
@@ -338,6 +339,16 @@ class Viewer(QMainWindow):
             path = self.voice_prompt_panel.selected_path()
             if path is None or not os.path.isfile(path):
                 self.log_display_panel.log_message('warning', f'Voice prompt file not found: {path}')
+            elif not (self.enable_instructions and self.exp_config.get_param('instruction_type') == 'audio'):
+                # Open the audio device and load the file now, before the Rx
+                # stream starts - doing it mid-recording blocks this thread
+                # (and the GIL) long enough to make the receiver drop samples.
+                # (Skipped with audio instructions, which reload the shared
+                # pygame music player; the prompt then loads when it plays.)
+                try:
+                    prepare_voice_prompt(path)
+                except Exception as e:
+                    self.log_display_panel.log_message('warning', f'Could not preload voice prompt: {e}')
 
         # Start receiving threads
         for idx, cfg in enumerate(self.usrp_config):
@@ -353,7 +364,10 @@ class Viewer(QMainWindow):
                 # Annotation T=0 = first sample in the file. Devices start on a
                 # shared timed command, so the first one speaks for all.
                 self.usrp_rx_thread[idx].streamStarted.connect(self.annotate_event_panel.set_data_start_time)
-            self.usrp_rx_thread[idx].start()
+            # Highest OS priority: the thread mostly sleeps inside recv(), but
+            # must get the CPU straight away when data is ready, or the
+            # device buffer overflows ("Rx dropped N samples")
+            self.usrp_rx_thread[idx].start(QThread.Priority.TimeCriticalPriority)
 
         # Start display thread
         self.display_thread = DisplayWorker(
@@ -381,6 +395,9 @@ class Viewer(QMainWindow):
         self.save_thread.start()
         # Annotation files (if any get created) share the data file's name
         self.annotate_event_panel.set_output_path(self.save_thread.out_file)
+        # Snapshot: the checkbox can be toggled mid-recording, but whether this
+        # recording writes files was decided here (SaveWorker above)
+        self._recording_saving = self.saving_status
         if self.saving_status:
             self._open_log_file(self.save_thread.out_file)
 
@@ -407,8 +424,12 @@ class Viewer(QMainWindow):
         self._close_log_file()
         # '_log.txt', not '.log' - the annotation panel already uses <stem>.log
         log_path = os.path.splitext(str(data_path))[0] + '_log.txt'
-        # delay=True: the file is only created once something is logged
+        # Irregular events only (Rx drop / overflow, Tx underflow, save backlog,
+        # errors ...). Annotations and voice prompts go to the annotation .log,
+        # so info/debug lines are not duplicated here. delay=True: the file is
+        # only created on the first warning/error, so a clean recording has none.
         handler = logging.FileHandler(log_path, encoding='utf-8', delay=True)
+        handler.setLevel(logging.WARNING)
         handler.setFormatter(self.log_display_panel.log_handler.formatter)
         self.logger.addHandler(handler)
         self._log_file_handler = handler
@@ -445,8 +466,8 @@ class Viewer(QMainWindow):
             self.log_display_panel.log_message('error', f'Could not play voice prompt: {e}')
             return
         name = os.path.basename(path)
-        self.log_display_panel.log_message('info', f'Voice prompt: {name}')
-        # Timestamp the prompt onset against T=0 in the annotation files
+        # Written to the annotation .log like a mark, timestamped at the real
+        # playback onset (same T=0 clock as the marks)
         self.annotate_event_panel.record_annotation(custom_text=f'Voice prompt: {name}', press_time=onset)
 
     def _begin_calibration_episode(self, phase):
@@ -548,10 +569,11 @@ class Viewer(QMainWindow):
         self.calibration_analyzers[phase] = analyzer
 
         result = analyzer.result()
-        self.calibration_results[phase] = {
-            label: dict(res, cvi=analyzer.compute_cvi(label), lut=analyzer.compute_lut(label))
-            for label, res in result.items()
-        }
+        # CVI / LUT are deliberately NOT computed here: for the 'start' phase
+        # this runs on the GUI thread right before normal recording begins, so
+        # the grid search would compete with data collection. They are filled
+        # in by _compute_calibration_corrections() after recording has stopped.
+        self.calibration_results[phase] = {label: dict(res) for label, res in result.items()}
         self.calibration_panel.show_result(result)
 
         if phase == 'start':
@@ -640,6 +662,15 @@ class Viewer(QMainWindow):
         self._calibration_probe_dialog = dialog
         dialog.show()
 
+        if not self._recording_saving:
+            # Nothing recorded to disk -> no calibration JSON / .h5 / plot either
+            # (CVI / LUT only feed the JSON, so skip computing them too)
+            self.log_display_panel.log_message('debug', 'Calibration: saving disabled - JSON / plot not written')
+            self.calibration_results = {}
+            return
+
+        self._compute_calibration_corrections()
+
         out_path = None
         try:
             out_path = write_calibration_result(self.exp_config, self.usrp_config, self.calibration_results)
@@ -650,11 +681,12 @@ class Viewer(QMainWindow):
         if out_path is not None:
             # Siblings of the JSON, so they share its _N suffix
             stem = os.path.splitext(out_path)[0]
-            try:
-                sig_path = write_calibration_signals(self.calibration_analyzers, f'{stem}.h5')
-                self.log_display_panel.log_message('debug', f'Calibration signals saved to {sig_path}')
-            except Exception as e:
-                self.log_display_panel.log_message('error', f'Failed to save calibration signals: {e}')
+            if self.calibration_panel.save_signals_enabled():
+                try:
+                    sig_path = write_calibration_signals(self.calibration_analyzers, f'{stem}.h5')
+                    self.log_display_panel.log_message('debug', f'Calibration signals saved to {sig_path}')
+                except Exception as e:
+                    self.log_display_panel.log_message('error', f'Failed to save calibration signals: {e}')
 
             # Grab once the dialog has been laid out
             QTimer.singleShot(0, lambda: self._save_calibration_plot(dialog, f'{stem}_probe.png'))
@@ -662,6 +694,28 @@ class Viewer(QMainWindow):
         # Consume the results so a later _finish_stop_recording (e.g. from
         # closeEvent) doesn't write a duplicate _calibration_2.json.
         self.calibration_results = {}
+
+    def _compute_calibration_corrections(self):
+        '''Offline CVI / LUT for every calibration phase. Only called from
+        _finish_stop_recording (via _show_calibration_outputs), after the Rx
+        threads have been joined and the Save thread has flushed and exited,
+        so the grid search never competes with data collection.'''
+        self.log_display_panel.log_message('debug', 'Calibration: computing CVI / LUT')
+        for phase, channels in self.calibration_results.items():
+            analyzer = self.calibration_analyzers.get(phase)
+            if analyzer is None:
+                continue
+            for label, res in channels.items():
+                try:
+                    res['cvi'] = analyzer.compute_cvi(label)
+                except Exception as e:
+                    res['cvi'] = None
+                    self.log_display_panel.log_message('error', f'Calibration CVI failed ({phase}/{label}): {e}')
+                try:
+                    res['lut'] = analyzer.compute_lut(label)
+                except Exception as e:
+                    res['lut'] = None
+                    self.log_display_panel.log_message('error', f'Calibration LUT failed ({phase}/{label}): {e}')
 
     def _save_calibration_plot(self, dialog, path):
         try:

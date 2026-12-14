@@ -18,9 +18,14 @@ class Controller(QThread):
         # Performs device discovery and initialization in its own separate thread.
         try:
             ser = get_usrp_address(self.config.device_name)
-            if ser is not None:
-                addr = uhd.find(f'serial={ser}')[0]
+            found = uhd.find(f'serial={ser}') if ser is not None else []
+            if found:
+                addr = found[0]
             else:
+                if ser is not None:
+                    # The cached device was swapped out / unplugged - look
+                    # for whatever matches device_args and re-cache it
+                    self.logEvent.emit('warning', f'Cached USRP serial {ser} not found - searching with device_args')
                 found = uhd.find(self.config.device_args)
                 if not found:
                     raise RuntimeError(

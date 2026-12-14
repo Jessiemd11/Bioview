@@ -231,7 +231,6 @@ class SaveWorker(QThread):
                     channel_key = channel_key,
                     t_idx = t_idx
                 )
-                self.logEvent.emit('debug', f'Processed channel {channel_key} with index {channel_idx}')
                 cal_results[channel_idx] = np.stack(cal_comps, axis=-1)
                 save_results[channel_idx] = np.stack(save_comps, axis=-1)
 
@@ -246,7 +245,6 @@ class SaveWorker(QThread):
         cal_data, processed = self._process(buffer_data)
         start_sample = self.samples_processed
         self.samples_processed += buffer_data.shape[1]
-        self.logEvent.emit('debug', f'Processed data shape {processed.shape}')
 
         # Add to display queue
         try:

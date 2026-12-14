@@ -27,6 +27,12 @@ class CalibrationPanel(QGroupBox):
         self.calibrate_checkbox.clicked.connect(self.on_calibrate_toggled)
         layout.addWidget(self.calibrate_checkbox)
 
+        # Off by default: the calibration-rate signal file is large and only
+        # needed for offline checks (the JSON/PNG are always saved)
+        self.save_h5_checkbox = QCheckBox(' Save .h5 ?')
+        self.save_h5_checkbox.setToolTip('Also save the calibration signals to <name>_calibration.h5')
+        layout.addWidget(self.save_h5_checkbox)
+
         self.indicators = {}
         for label in self.channel_labels:
             lbl = QLabel(label)
@@ -44,6 +50,10 @@ class CalibrationPanel(QGroupBox):
 
     def update_button_states(self, connection_status, running_status):
         self.calibrate_checkbox.setEnabled(running_status == RunningStatus.STOPPED)
+        self.save_h5_checkbox.setEnabled(running_status == RunningStatus.STOPPED)
+
+    def save_signals_enabled(self):
+        return self.save_h5_checkbox.isChecked()
 
     def set_running(self, running: bool):
         '''Called at the start of a calibration episode to reset the LEDs to
