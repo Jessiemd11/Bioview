@@ -4,7 +4,11 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from bioview.constants import INIT_DELAY
 from bioview.types import UsrpConfiguration
-from bioview.utils import TriangleGenerator, send_all
+from bioview.utils import TriangleGenerator, send_all, drain_tx_async_msgs, wait_burst_ack
+
+# How long to wait, after the final end-of-burst, for the device to confirm it
+# has played the whole episode (see run())
+BURST_ACK_TIMEOUT_S = 1.0
 
 # Fixed calibration injection parameters, tuned for this experiment protocol:
 # Atri=0.5, ftri=2 kHz, Tburst=2.5 ms, Trpt=1 s, 80/20 rise/fall. Changing TRI_FREQ_HZ/
@@ -134,6 +138,11 @@ class CalibrationTransmitWorker(QThread):
 
     def run(self):
         self.logEvent.emit('debug', 'Calibration transmission started')
+        async_md = uhd.types.TXAsyncMetadata()
+        # Messages left over from the previous user of this streamer
+        drain_tx_async_msgs(self.tx_streamer, async_md)
+        underflows = errors = 0
+
         tx_metadata = uhd.types.TXMetadata()
         tx_metadata.start_of_burst = True
         tx_metadata.end_of_burst = False
@@ -159,9 +168,28 @@ class CalibrationTransmitWorker(QThread):
                 self.logEvent.emit('warning', f'Calibration Tx sent only {sent} of {waveform.shape[1]} samples')
             period_idx += 1
 
+            # Read async messages as they come, so they neither pile up for the
+            # normal TransmitWorker nor go unreported
+            new_underflows, new_errors = drain_tx_async_msgs(self.tx_streamer, async_md)
+            underflows += new_underflows
+            errors += new_errors
+
         # End transmission
         tx_metadata.end_of_burst = True
         self.tx_streamer.send(np.zeros((len(self.tx_channels), 1), dtype=np.complex64), tx_metadata)
+
+        # Only report finished once the device has really played the episode:
+        # samples are still queued in the (deep) host Tx buffer when send()
+        # returns. The app marks the end of the analysis window, and starts
+        # normal Tx with a short timed delay, from this point.
+        new_underflows, new_errors, acked = wait_burst_ack(
+            self.tx_streamer, async_md, BURST_ACK_TIMEOUT_S, num_channels=len(self.tx_channels))
+        underflows += new_underflows
+        errors += new_errors
+        if not acked:
+            self.logEvent.emit('debug', f'Calibration Tx: no burst ACK within {BURST_ACK_TIMEOUT_S:.1f} s')
+        if underflows or errors:
+            self.logEvent.emit('warning', f'Calibration Tx: {underflows} underflow(s) / {errors} late/sequence error(s) during the episode')
         self.logEvent.emit('debug', 'Calibration transmission stopped')
         self.finished.emit()
 

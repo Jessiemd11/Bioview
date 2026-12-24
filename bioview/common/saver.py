@@ -1,3 +1,4 @@
+import math
 import time
 import queue
 import h5py
@@ -12,6 +13,9 @@ from bioview.types import UsrpConfiguration, ExperimentConfiguration
 # Warn when the Rx queues hold more than this much unprocessed signal
 BACKLOG_WARN_S = 1.0
 BACKLOG_CHECK_S = 5.0
+# Longest LO period (samples) worth tabulating; beyond it (or for a non-integer
+# samp_rate / IF) the downconversion falls back to np.exp per chunk
+LO_TABLE_MAX_PERIOD = 100000
 
 class SaveWorker(QThread):
     data_ready = pyqtSignal(dict)
@@ -72,14 +76,21 @@ class SaveWorker(QThread):
                            num_channels = num_channels,
                            chunk_size=500)
 
+        # Downconversion LO per Tx/IF column: one period of exp(-j*2*pi*f_IF*n/fs),
+        # tiled on demand (see _lo_slice), or None -> np.exp fallback
+        self.lo_tables = [self._make_lo_table(freq) for freq in exp_config.channel_ifs]
+        self.lo_tiled = [None] * len(self.lo_tables)
+
         # Initialize states for all valid declared channel combinations
-        self.phase_accumulator = {}
+        self.lo_index = {}                  # device sample index mod LO period (table path)
+        self.phase_accumulator = {}         # LO phase in rad (np.exp fallback only)
         self.filter_states = {}
         self.baseband_filter_states = {}
         self.decim_remainder = {}
         self.save_filter_states = {}
         self.decim2_remainder = {}
         for ch_key in self.exp_config.data_mapping.keys():
+            self.lo_index[ch_key] = 0
             self.phase_accumulator[ch_key] = 0.0
             self.filter_states[ch_key] = None
             self.baseband_filter_states[ch_key] = None
@@ -96,6 +107,31 @@ class SaveWorker(QThread):
                             samp_rate=self.exp_config.samp_rate,
                             btype='band', order=order)
         return filter
+
+    def _make_lo_table(self, if_freq):
+        ''' One period of the downconversion LO, exp(-j*2*pi*f_IF*n/fs), when
+        fs / gcd(fs, f_IF) samples is a short whole period (10 samples at
+        100 kHz / 1 MS/s, 50 at 140 kHz) - else None. The phase is computed
+        from (f_IF * n) mod fs in integers, so it is exact and never drifts. '''
+        fs = self.exp_config.samp_rate
+        fs_i, f_i = int(round(fs)), int(round(if_freq))
+        if fs_i <= 0 or fs_i != fs or f_i != if_freq:
+            return None
+        period = fs_i // math.gcd(fs_i, abs(f_i))
+        if period > LO_TABLE_MAX_PERIOD:
+            return None
+        n = np.arange(period, dtype=np.int64)
+        return np.exp(-2j * np.pi * ((f_i * n) % fs_i) / fs_i)
+
+    def _lo_slice(self, t_idx, start, n):
+        ''' LO samples [start, start + n) of column t_idx (start < period), as a
+        view into a tiled copy of the table - no per-chunk exp() or copy. '''
+        table = self.lo_tables[t_idx]
+        tiled = self.lo_tiled[t_idx]
+        if tiled is None or len(tiled) < start + n:
+            reps = -(-(start + n) // len(table)) + 1
+            tiled = self.lo_tiled[t_idx] = np.tile(table, reps)
+        return tiled[start:start + n]
 
     def _load_save_filter(self, order: int = 4):
         # Anti-alias LPF ahead of the stage-2 decimation, designed at the
@@ -146,19 +182,22 @@ class SaveWorker(QThread):
         filt_data, new_filter_state = apply_filter(data, filter, zi=current_filter_state)
         self.filter_states[channel_key] = new_filter_state
         
-        # Get the current accumulated phase for this channel
-        current_phase = self.phase_accumulator[channel_key]
-        
-        # Get phase for all samples
-        phase_increment = 2 * np.pi * if_freq / self.exp_config.samp_rate
-        phases = current_phase + np.arange(len(filt_data)) * phase_increment
-        
-        # Down-convert from IF to baseband with phase continuity
-        downconversion = np.exp(-1j * phases)
-        baseband_data = filt_data * downconversion 
-        
-        # Update phase accumulator for next buffer (mod 2π to prevent numerical drift)
-        self.phase_accumulator[channel_key] = (phases[-1] + phase_increment)
+        # Down-convert from IF to baseband with phase continuity (the LO is
+        # locked to the device sample count, see _skip_samples)
+        n = len(filt_data)
+        table = self.lo_tables[t_idx]
+        if table is not None:
+            start = self.lo_index[channel_key]
+            downconversion = self._lo_slice(t_idx, start, n)
+            self.lo_index[channel_key] = (start + n) % len(table)
+        else:
+            current_phase = self.phase_accumulator[channel_key]
+            phase_increment = 2 * np.pi * if_freq / self.exp_config.samp_rate
+            phases = current_phase + np.arange(n) * phase_increment
+            downconversion = np.exp(-1j * phases)
+            # Next buffer's start phase, mod 2pi to keep float precision
+            self.phase_accumulator[channel_key] = (current_phase + n * phase_increment) % (2 * np.pi)
+        baseband_data = filt_data * downconversion
 
         # Anti-alias LPF before decimation (a plain block average is not a
         # steep enough filter to protect the triangle probe's harmonics)
@@ -277,7 +316,13 @@ class SaveWorker(QThread):
         drop turns into a lasting phase step of 2*pi*f_IF*gap/fs. '''
         for r_idx in self.usrp_config[dev_idx].absolute_channel_nums:
             for t_idx, channel_key in enumerate(self.exp_config.channel_mapping[r_idx]):
-                if channel_key in self.phase_accumulator:
+                if channel_key not in self.lo_index:
+                    continue
+                table = self.lo_tables[t_idx]
+                if table is not None:
+                    # Exact: the LO is a function of the sample index alone
+                    self.lo_index[channel_key] = (self.lo_index[channel_key] + gap) % len(table)
+                else:
                     advance = 2 * np.pi * self.exp_config.channel_ifs[t_idx] * gap / self.exp_config.samp_rate
                     self.phase_accumulator[channel_key] = (self.phase_accumulator[channel_key] + advance) % (2 * np.pi)
 

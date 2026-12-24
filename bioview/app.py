@@ -6,7 +6,7 @@ import os
 import queue
 import logging
 
-from PyQt6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QStatusBar
+from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QStatusBar
 from PyQt6.QtGui import QIcon, QGuiApplication
 from PyQt6.QtCore import QMutex, Qt, QTimer, QThread
 
@@ -17,9 +17,11 @@ from bioview.common import SaveWorker, DisplayWorker, InstructionsWorker, Calibr
 from bioview.biopac import BiopacController
 from bioview.utils import get_channel_map, boost_process
 
-# The calibration analyzer is fed exactly the slice of the processed stream
-# that belongs to its episode, located by raw-sample count rather than by
-# wall-clock time: once the Save pipeline runs behind the radio (it did, by
+# Each calibration episode's slice of the processed (calibration-rate) stream
+# is collected while recording and only analyzed once the recording has
+# stopped (_run_calibration_analysis), so no calibration computation competes
+# with data collection. The slice is located by raw-sample count rather than
+# by wall-clock time: once the Save pipeline runs behind the radio (it did, by
 # several seconds, late in a long recording), "whatever arrives while the
 # calibration Tx is running" is stale pre-probe data and the probe itself is
 # still sitting in the Rx queue.
@@ -107,12 +109,14 @@ class Viewer(QMainWindow):
         ### calibration being its own separate session.
         self.calibration_enabled = False
         self.usrp_cal_tx_thread = [None] * len(self.usrp_config)
-        self.calibration_analyzers = {}     # phase ('start'/'end') -> CalibrationAnalyzer
-        self.calibration_results = {}       # phase -> {label: {...result, cvi, lut}}; cvi/lut added after recording stops
-        self._cal_phase = None              # phase currently in progress, or None
+        self.calibration_analyzers = {}     # phase ('start'/'end') -> CalibrationAnalyzer, built after recording stops
+        self.calibration_results = {}       # phase -> {label: {...result, cvi, lut}}, filled after recording stops
+        # phase -> dict(start, end, payloads, done, save_iq): the raw-sample
+        # window [start, end) of each episode and the processed payloads
+        # collected for it (end is None while its calibration Tx still runs)
+        self._cal_captures = {}
+        self._cal_phase = None              # phase whose calibration Tx is running (or, for 'end', still being collected), or None
         self._cal_tx_finished_count = 0
-        self._cal_start_sample = None       # raw-sample window fed to the analyzer
-        self._cal_end_sample = None
         self._cal_episode_id = 0
         self._calibration_probe_dialog = None
 
@@ -330,6 +334,7 @@ class Viewer(QMainWindow):
 
         self.calibration_analyzers = {}
         self.calibration_results = {}
+        self._cal_captures = {}
         self._cal_phase = None
 
         # Check the voice prompt now rather than only once it is due to play
@@ -448,7 +453,10 @@ class Viewer(QMainWindow):
                 tx_streamer = self.tx_streamers[idx]
             )
             self.usrp_tx_thread[idx].logEvent.connect(self.log_display_panel.log_message)
-            self.usrp_tx_thread[idx].start()
+            # Same priority as Rx: this thread sleeps inside send() almost all
+            # the time, but has the tighter deadline of the two (the host Tx
+            # buffer is far shallower than the Rx one)
+            self.usrp_tx_thread[idx].start(QThread.Priority.TimeCriticalPriority)
 
         # Normal recording begins here - straight from start_recording, or
         # once the start calibration episode is done
@@ -475,11 +483,12 @@ class Viewer(QMainWindow):
         if self.running_status != RunningStatus.RUNNING:
             return
 
+        # LEDs stay PENDING until the episodes are analyzed, after Stop
         self.calibration_panel.set_running(True)
 
         # Construct the calibration Tx workers (and pay their waveform
         # precompute cost, which generates a ~1s buffer per Tx channel) BEFORE
-        # marking the start of the analyzer's window. The analyzer's shadow
+        # marking the start of the episode's window. The analyzer's shadow
         # TriangleGenerator starts its own "period 0" clock at the first chunk
         # it is fed - if Tx construction cost sits between marking that point
         # and .start(), it directly adds to the gap between "analyzer thinks
@@ -488,8 +497,6 @@ class Viewer(QMainWindow):
         # last step.
         self._cal_phase = phase
         self._cal_tx_finished_count = 0
-        self._cal_start_sample = None
-        self._cal_end_sample = None
         self._cal_episode_id += 1
         for idx, cfg in enumerate(self.usrp_config):
             self.usrp_cal_tx_thread[idx] = CalibrationTransmitWorker(
@@ -501,28 +508,34 @@ class Viewer(QMainWindow):
             self.usrp_cal_tx_thread[idx].logEvent.connect(self.log_display_panel.log_message)
             self.usrp_cal_tx_thread[idx].finished.connect(self._on_calibration_tx_finished)
 
-        analyzer = CalibrationAnalyzer(self.exp_config, save_iq=self.save_thread.save_iq)
-        self.calibration_analyzers[phase] = analyzer
-        # From here on _feed_calibration passes processed data to the analyzer
-        self._cal_start_sample = self._rx_samples_received()
+        # From here on _feed_calibration collects the processed stream for this
+        # episode - only collects: it is analyzed after the recording stops
+        self._cal_captures[phase] = dict(start=self._rx_samples_received(), end=None, payloads=[],
+                                         done=False, save_iq=self.save_thread.save_iq)
 
         for cal_tx_thread in self.usrp_cal_tx_thread:
-            cal_tx_thread.start()
+            # Same reasoning as normal Tx - see _start_normal_transmit
+            cal_tx_thread.start(QThread.Priority.TimeCriticalPriority)
 
     def _rx_samples_received(self):
         counts = [rx.total_samps_received for rx in self.usrp_rx_thread if rx is not None]
         return min(counts) if counts else 0
 
     def _feed_calibration(self, payload):
-        if self._cal_phase is None or self._cal_start_sample is None:
-            return
-        analyzer = self.calibration_analyzers.get(self._cal_phase)
-        if analyzer is None or payload['end_sample'] <= self._cal_start_sample:
-            return   # data received before the episode started (pipeline backlog)
-        if self._cal_end_sample is None or payload['start_sample'] < self._cal_end_sample:
-            analyzer.add_chunk(payload)
-        if self._cal_end_sample is not None and payload['end_sample'] >= self._cal_end_sample:
-            self._finalize_calibration_episode()
+        ''' Keep every processed payload that overlaps an open episode window.
+        No analysis here (see _run_calibration_analysis). A window is complete
+        once a payload reaching past its end arrives. '''
+        end_complete = False
+        for phase, cap in self._cal_captures.items():
+            if cap['done'] or payload['end_sample'] <= cap['start']:
+                continue   # closed, or data from before the episode (pipeline backlog)
+            if cap['end'] is None or payload['start_sample'] < cap['end']:
+                cap['payloads'].append(payload)
+            if cap['end'] is not None and payload['end_sample'] >= cap['end']:
+                cap['done'] = True
+                end_complete = end_complete or (phase == 'end' and self._cal_phase == 'end')
+        if end_complete:
+            self._finish_end_calibration()
 
     def _on_calibration_tx_finished(self):
         self._cal_tx_finished_count += 1
@@ -533,63 +546,56 @@ class Viewer(QMainWindow):
             if cal_tx_thread is not None:
                 cal_tx_thread.wait()
 
-        # Don't analyze yet - the probe may still be queued behind a backlog in
-        # the Save pipeline. _feed_calibration finalizes once processing gets
-        # to the end of the episode's window.
+        phase = self._cal_phase
+        cap = self._cal_captures.get(phase) if phase is not None else None
+        if cap is None:
+            return   # aborted
+
+        # Close the window. The calibration Tx only reports finished once the
+        # device has played the whole episode (burst ACK), so the receivers
+        # are at (or just past) its end. The probe itself may still be queued
+        # behind a backlog in the Save pipeline - _feed_calibration keeps
+        # collecting until processing gets past the end of the window.
         samp_rate = self.exp_config.samp_rate
-        self._cal_end_sample = max(
-            self._cal_start_sample + 1,
-            self._rx_samples_received() - int(CAL_WINDOW_END_BEFORE_TX_DONE_S * samp_rate))
-        lag_s = (self._cal_end_sample - self.save_thread.samples_processed) / samp_rate
-        if lag_s <= 0:
-            # Already processed (and fed) past the end of the window
-            self._finalize_calibration_episode()
+        cap['end'] = max(cap['start'] + 1,
+                         self._rx_samples_received() - int(CAL_WINDOW_END_BEFORE_TX_DONE_S * samp_rate))
+
+        if phase == 'start':
+            # Normal recording takes over straight away - nothing to compute now
+            self._cal_phase = None
+            self._start_normal_transmit()
             return
+
+        # 'end': stop the recording once the whole window has been processed
+        lag_s = (cap['end'] - self.save_thread.samples_processed) / samp_rate
         if lag_s > 1.0:
             self.log_display_panel.log_message('info', f'Calibration: waiting for {lag_s:.1f} s of queued data to be processed')
         episode_id = self._cal_episode_id
         QTimer.singleShot(CAL_DRAIN_TIMEOUT_MS, lambda: self._on_calibration_drain_timeout(episode_id))
 
     def _on_calibration_drain_timeout(self, episode_id):
-        if episode_id != self._cal_episode_id or self._cal_phase is None or self._cal_end_sample is None:
-            return   # already finalized (or aborted)
-        self.log_display_panel.log_message('warning', 'Calibration: timed out waiting for the Save pipeline - analyzing the data received so far')
-        self._finalize_calibration_episode()
+        cap = self._cal_captures.get('end')
+        if episode_id != self._cal_episode_id or self._cal_phase != 'end' or cap is None or cap['done']:
+            return   # already finished (or aborted)
+        self.log_display_panel.log_message('warning', 'Calibration: timed out waiting for the Save pipeline - using the data received so far')
+        self._finish_end_calibration()
 
-    def _finalize_calibration_episode(self):
-        phase = self._cal_phase
-        analyzer = self.calibration_analyzers[phase]
+    def _finish_end_calibration(self):
+        cap = self._cal_captures.get('end')
+        if cap is not None:
+            cap['done'] = True
         self._cal_phase = None
-        self._cal_start_sample = None
-        self._cal_end_sample = None
-
-        # The analyzer's live shadow clock is anchored on a stale first chunk;
-        # re-anchor on where the probe really is and replay.
-        analyzer = analyzer.realigned()
-        self.calibration_analyzers[phase] = analyzer
-
-        result = analyzer.result()
-        # CVI / LUT are deliberately NOT computed here: for the 'start' phase
-        # this runs on the GUI thread right before normal recording begins, so
-        # the grid search would compete with data collection. They are filled
-        # in by _compute_calibration_corrections() after recording has stopped.
-        self.calibration_results[phase] = {label: dict(res) for label, res in result.items()}
-        self.calibration_panel.show_result(result)
-
-        if phase == 'start':
-            self._start_normal_transmit()
-        else:
-            self._finish_stop_recording()
+        self._finish_stop_recording()
 
     def _abort_calibration_threads(self):
         for cal_tx_thread in self.usrp_cal_tx_thread:
             if cal_tx_thread is not None:
                 cal_tx_thread.stop()
                 cal_tx_thread.wait()
-        # Stops _feed_calibration and any pending drain timeout
+        # Stops _feed_calibration for an episode cut short (and any pending
+        # drain timeout); an incomplete episode is not analyzed
         self._cal_phase = None
-        self._cal_start_sample = None
-        self._cal_end_sample = None
+        self._cal_captures = {phase: cap for phase, cap in self._cal_captures.items() if cap['done']}
 
     def stop_recording(self):
         # Cut a still-playing prompt off rather than letting it run over the
@@ -646,11 +652,47 @@ class Viewer(QMainWindow):
         # Update UI
         self.update_buttons()
 
-        if 'start' in self.calibration_results and 'end' in self.calibration_results:
-            self._show_calibration_outputs()
+        # All calibration computation happens here, with Rx joined and the
+        # Save thread flushed - never while data is being collected
+        captures, self._cal_captures = self._cal_captures, {}
+        if 'start' in captures and 'end' in captures:
+            self.log_display_panel.log_message('info', 'Calibration: calculating...')
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            t0 = time.monotonic()
+            try:
+                self._run_calibration_analysis(captures)
+                if 'start' in self.calibration_results and 'end' in self.calibration_results:
+                    self._show_calibration_outputs()
+            finally:
+                QApplication.restoreOverrideCursor()
+            self.log_display_panel.log_message('info', f'Calibration: done in {time.monotonic() - t0:.1f} s')
 
         # After the calibration JSON message, so it is in the file too
         self._close_log_file()
+
+    def _run_calibration_analysis(self, captures):
+        '''Analyze each collected calibration episode: re-anchor on where the
+        probe really is (realigned), then per-channel quality (result). Fills
+        calibration_analyzers / calibration_results and the panel's LEDs.
+        CVI / LUT follow in _show_calibration_outputs (only when saving).'''
+        for phase in ('start', 'end'):
+            cap = captures.get(phase)
+            if cap is None:
+                continue
+            try:
+                analyzer = CalibrationAnalyzer(self.exp_config, save_iq=cap['save_iq'])
+                for payload in cap['payloads']:
+                    analyzer.add_chunk(payload)
+                # The shadow clock is anchored on the episode's (stale) first
+                # chunk; re-anchor on the probe actually found and replay
+                analyzer = analyzer.realigned()
+                result = analyzer.result()
+            except Exception as e:
+                self.log_display_panel.log_message('error', f'Calibration analysis failed ({phase}): {e}')
+                continue
+            self.calibration_analyzers[phase] = analyzer
+            self.calibration_results[phase] = {label: dict(res) for label, res in result.items()}
+            self.calibration_panel.show_result(result)
 
     def _show_calibration_outputs(self):
         start_analyzer = self.calibration_analyzers.get('start')
@@ -699,7 +741,8 @@ class Viewer(QMainWindow):
         '''Offline CVI / LUT for every calibration phase. Only called from
         _finish_stop_recording (via _show_calibration_outputs), after the Rx
         threads have been joined and the Save thread has flushed and exited,
-        so the grid search never competes with data collection.'''
+        so the grid search never competes with data collection. Results are
+        written to the JSON only, so this is skipped when not saving.'''
         self.log_display_panel.log_message('debug', 'Calibration: computing CVI / LUT')
         for phase, channels in self.calibration_results.items():
             analyzer = self.calibration_analyzers.get(phase)

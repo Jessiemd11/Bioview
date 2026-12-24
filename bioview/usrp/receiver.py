@@ -4,7 +4,7 @@ import queue
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from bioview.constants import INIT_DELAY, SETTLING_TIME, SAVE_BUFFER_SIZE
+from bioview.constants import INIT_DELAY, SETTLING_TIME, SAVE_BUFFER_SIZE, RX_RECV_TIMEOUT_S
 from bioview.types import UsrpConfiguration
 
 # Diagnostics: a drop is attributed to an Rx-thread stall longer than
@@ -143,7 +143,8 @@ class ReceiveWorker(QThread):
                     continue
                 else:
                     started = True
-                    timeout = INIT_DELAY # Reduce timeout once the stream is flowing
+                    # Steady-state timeout - see RX_RECV_TIMEOUT_S
+                    timeout = RX_RECV_TIMEOUT_S
         
             # Reference: uhd/examples/python/benchmark_rate.py
             # Handle the error codes

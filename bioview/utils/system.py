@@ -57,4 +57,20 @@ def boost_process():
     else:
         msgs.append(('warning', f'Could not raise process priority (error {ctypes.get_last_error()})'))
 
+    # 1 ms system timer resolution. Python hands the GIL between threads on a
+    # timed wait that otherwise rounds up to the default ~15.6 ms tick - long
+    # enough on its own to starve the Tx thread into an underflow. (The power
+    # throttling setting above only keeps Windows from ignoring this request
+    # while the window is minimized / hidden.) Released at process exit.
+    try:
+        winmm = ctypes.WinDLL('winmm')
+        winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
+        winmm.timeBeginPeriod.restype = wintypes.UINT
+        if winmm.timeBeginPeriod(1) == 0:   # TIMERR_NOERROR
+            msgs.append(('info', 'Windows timer resolution set to 1 ms'))
+        else:
+            msgs.append(('warning', 'Could not set the Windows timer resolution to 1 ms'))
+    except (OSError, AttributeError) as e:
+        msgs.append(('warning', f'Windows timer resolution control not available: {e}'))
+
     return msgs

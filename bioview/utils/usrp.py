@@ -175,15 +175,26 @@ def send_all(tx_streamer, buf, tx_metadata, keep_going=lambda: True, timeout: fl
     return sent
 
 
+_TX_EVENT_CODES = None
+
+def _tx_event_codes():
+    """ (underflow_codes, error_codes, ack_codes) as uhd TXMetadataEventCode tuples. """
+    global _TX_EVENT_CODES
+    if _TX_EVENT_CODES is None:
+        import uhd
+        codes = uhd.types.TXMetadataEventCode
+        # Look names up defensively - the enum's members differ between UHD versions
+        pick = lambda *names: tuple(c for c in (getattr(codes, n, None) for n in names) if c is not None)
+        _TX_EVENT_CODES = (pick('underflow', 'underflow_in_packet'),
+                           pick('time_error', 'seq_error', 'seq_error_in_packet'),
+                           pick('burst_ack'))
+    return _TX_EVENT_CODES
+
+
 def drain_tx_async_msgs(tx_streamer, async_md):
     """ Non-blocking: consume pending Tx async messages. Returns
     (underflows, time_errors) - time_errors being late / sequence errors. """
-    import uhd
-    codes = uhd.types.TXMetadataEventCode
-    # Look names up defensively - the enum's members differ between UHD versions
-    pick = lambda *names: tuple(c for c in (getattr(codes, n, None) for n in names) if c is not None)
-    underflow_codes = pick('underflow', 'underflow_in_packet')
-    error_codes = pick('time_error', 'seq_error', 'seq_error_in_packet')
+    underflow_codes, error_codes, _ = _tx_event_codes()
     underflows = errors = 0
     while tx_streamer.recv_async_msg(async_md, 0.0):
         if async_md.event_code in underflow_codes:
@@ -191,6 +202,37 @@ def drain_tx_async_msgs(tx_streamer, async_md):
         elif async_md.event_code in error_codes:
             errors += 1
     return underflows, errors
+
+
+def wait_burst_ack(tx_streamer, async_md, timeout: float = 1.0, num_channels: int = 1, poll_s: float = 0.005):
+    """ After an end-of-burst, wait until the device reports it has played the
+    whole burst (one burst ACK per channel), so a following timed start can't
+    land on samples still queued in the host/device Tx buffers.
+
+    Polls with a zero timeout and sleeps in between (time.sleep releases the
+    GIL) rather than blocking inside UHD. Once the first ACK is in, waits only
+    briefly for the other channels' (they end on the same sample).
+
+    Returns (underflows, time_errors, acked) seen while waiting. """
+    import time
+    underflow_codes, error_codes, ack_codes = _tx_event_codes()
+    underflows = errors = acks = 0
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        while tx_streamer.recv_async_msg(async_md, 0.0):
+            code = async_md.event_code
+            if code in ack_codes:
+                acks += 1
+                if acks == 1:
+                    deadline = min(deadline, time.monotonic() + 0.05)
+            elif code in underflow_codes:
+                underflows += 1
+            elif code in error_codes:
+                errors += 1
+        if acks >= num_channels:
+            break
+        time.sleep(poll_s)
+    return underflows, errors, acks > 0
 
 
 def sample_index_at(secs: float, samp_rate: float) -> int:

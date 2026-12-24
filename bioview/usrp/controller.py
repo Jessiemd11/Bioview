@@ -2,7 +2,8 @@ import uhd
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from bioview.utils import setup_ref, setup_pps, check_channels, get_usrp_address, update_usrp_address 
+from bioview.utils import setup_ref, setup_pps, check_channels, get_usrp_address, update_usrp_address
+from bioview.constants import TX_NUM_SEND_FRAMES
 
 class Controller(QThread):
     initSucceeded = pyqtSignal(uhd.usrp.MultiUSRP, object, object)
@@ -38,7 +39,9 @@ class Controller(QThread):
                 # Store it for future use
                 update_usrp_address(self.config.device_name, ser)
             
-            self.usrp = uhd.usrp.MultiUSRP(f'serial={ser},num_recv_frames=1024')
+            # Deep host buffers both ways (~1 s Rx, ~0.26 s Tx at 2 ch x 1 MS/s):
+            # the default 16 Tx frames left only ~16 ms of slack -> underflows
+            self.usrp = uhd.usrp.MultiUSRP(f'serial={ser},num_recv_frames=1024,num_send_frames={TX_NUM_SEND_FRAMES}')
             
             # Always select the subdevice first, the channel mapping affects the other settings
             self.usrp.set_rx_subdev_spec(uhd.usrp.SubdevSpec(self.config.rx_subdev))
@@ -89,9 +92,9 @@ class Controller(QThread):
                 self.usrp.set_rx_antenna('RX2', chan)
             self.logEvent.emit('debug', 'Rx Channels Configured')
             
-            # Setup Tx channels   v
+            # Setup Tx channels
             tx_gain = self.config.tx_gain
-            for chan in tx_channels:
+            for idx, chan in enumerate(tx_channels):
                 self.usrp.set_tx_rate(samp_rate, chan)
                 self.usrp.set_tx_freq(carrier_freq, chan)
                 self.usrp.set_tx_gain(tx_gain[idx], chan)

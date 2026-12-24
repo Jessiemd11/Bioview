@@ -54,6 +54,20 @@ _QUALITY_RANK = {ChannelQualityStatus.GOOD: 0,
 _EPS = 1e-30
 
 
+def _row_ncc(rows, ref):
+    '''Pearson correlation of each row of `rows` (k, n) with `ref` (n,), as
+    np.corrcoef would give it (clipped to [-1, 1]). Rows with std < _EPS
+    (no correlation defined) get -inf.'''
+    rows_c = rows - rows.mean(axis=1, keepdims=True)
+    ref_c = ref - ref.mean()
+    row_ss = np.einsum('ij,ij->i', rows_c, rows_c)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        ncc = (rows_c @ ref_c) / np.sqrt(row_ss * float(ref_c @ ref_c))
+    ncc = np.clip(ncc, -1.0, 1.0)
+    ncc[(rows.std(axis=1) < _EPS) | ~np.isfinite(ncc)] = -np.inf
+    return ncc
+
+
 def _diff_noise_rms(y, mask):
     '''Noise RMS from first differences of contiguous masked samples.
     Slow motion (respiration, pulse) nearly cancels in the difference, so it is
@@ -743,15 +757,18 @@ class CalibrationAnalyzer:
 
             raw_ncc = float(np.corrcoef(np.abs(z), tri)[0, 1])
 
+            # Whole (r, theta) grid at once: row k = r index k // n_theta,
+            # theta index k % n_theta - the same order as a nested r / theta
+            # loop, so argmax (first maximum) picks what a strict '>' scan would
+            n_theta = len(CVI_THETA_STEPS)
+            shifts = (CVI_R_STEPS[:, None] * h_scale * unit_shifts[None, :]).ravel()
+            mag = np.abs(z[None, :] + shifts[:, None])
+            ncc = _row_ncc(mag, tri)
             best = None
-            for r in CVI_R_STEPS:
-                for theta, u in zip(CVI_THETA_STEPS, unit_shifts):
-                    mag = np.abs(z + r * h_scale * u)
-                    if mag.std() < _EPS:
-                        continue
-                    ncc = float(np.corrcoef(mag, tri)[0, 1])
-                    if best is None or ncc > best[2]:
-                        best = (float(r), float(theta), ncc)
+            if ncc.size:
+                k = int(np.argmax(ncc))
+                if np.isfinite(ncc[k]):
+                    best = (float(CVI_R_STEPS[k // n_theta]), float(CVI_THETA_STEPS[k % n_theta]), float(ncc[k]))
             if best is not None:
                 rs.append(best[0])
                 thetas.append(best[1])

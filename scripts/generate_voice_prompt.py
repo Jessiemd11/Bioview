@@ -20,6 +20,8 @@ import numpy as np
 
 RATE_HZ = 22050
 DIGITS = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十']
+# Volume multipliers for words the TTS voice speaks too quietly
+GAINS = {'一': 3.0, '五': 2.2}
 TAIL_S = 1.0           # silence after the last word
 SILENCE_LEVEL = 300    # int16 amplitude treated as silence when trimming
 
@@ -56,6 +58,9 @@ def load_trimmed(wav_path):
         raise RuntimeError(f'{wav_path} is silent')
     return x[loud[0]:loud[-1] + 1]
 
+def apply_gain(clip, gain):
+    return np.clip(np.rint(clip * gain), -32768, 32767).astype(np.int16)
+
 def build(words_at, out_path):
     ''' words_at: list of (onset_s, clip) - clips are int16 arrays at RATE_HZ. '''
     end = max(int(round(t * RATE_HZ)) + len(clip) for t, clip in words_at)
@@ -88,7 +93,7 @@ def main():
         for i, word in enumerate(words):
             path = Path(tmp) / f'{i}.wav'
             synthesize(word, path)
-            clips.append(load_trimmed(path))
+            clips.append(apply_gain(load_trimmed(path), GAINS.get(word, 1.0)))
 
     # 預備 at 0, 一 at `lead`, then every `interval`; 結束 one interval after the last count
     words_at = [(0.0, clips[0])] + [(args.lead + k * args.interval, clip) for k, clip in enumerate(clips[1:])]

@@ -4,24 +4,29 @@ import time
 import numpy as np 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from bioview.constants import INIT_DELAY
+from bioview.constants import INIT_DELAY, TX_NUM_SEND_FRAMES
 from bioview.types import UsrpConfiguration
-from bioview.utils import send_all, drain_tx_async_msgs, sample_index_at, time_spec_from_sample
+from bioview.utils import send_all, drain_tx_async_msgs, wait_burst_ack, sample_index_at, time_spec_from_sample
 
-# Length of waveform handed to each send() call. A short buffer (it used to be
-# ~7 ms) means this thread has to win the GIL every few ms against the Save /
-# GUI threads; any longer stall empties the device FIFO and the carrier drops
-# out (Tx underflow). ~150 ms per call leaves plenty of slack.
+# Length of waveform handed to each send() call. Longer calls mean fewer
+# wake-ups of this thread, but they do NOT add slack by themselves: send()
+# returns once the last frame is queued, so the margin before an underflow is
+# whatever the host Tx buffer holds (TX_NUM_SEND_FRAMES, set in the
+# controller) plus the device FIFO.
 TX_BUFFER_S = 0.15
 UNDERFLOW_REPORT_S = 10.0
-# After an underflow, restart the burst this far in the future - must be later
-# than the samples still queued in the host/device buffers (~2 buffers), or
-# the restart itself would arrive late.
+# After an underflow, restart the burst at least this far in the future. It
+# must be later than the samples still queued in the host/device buffers, or
+# the restart itself would arrive late - TransmitWorker raises it to the
+# actual queue depth + TX_RESTART_MARGIN_S.
 TX_RESTART_DELAY_S = 0.5
-# Underflow reports that arrive this soon after a restart belong to the same
-# incident - don't restart again for them
-TX_RESTART_HOLDOFF_S = TX_RESTART_DELAY_S + 0.3
+TX_RESTART_MARGIN_S = 0.25
+# Underflow reports that arrive this soon after a restart (beyond the restart
+# delay) belong to the same incident - don't restart again for them
+TX_RESTART_HOLDOFF_EXTRA_S = 0.3
 TX_RESTART_WARN_COUNT = 3
+# How long stop() waits for the device to confirm the final burst was played
+TX_BURST_ACK_TIMEOUT_S = 1.0
 
 class TransmitWorker(QThread):
     logEvent = pyqtSignal(str, str)
@@ -49,8 +54,14 @@ class TransmitWorker(QThread):
         self.usrp = usrp
         self.tx_streamer = tx_streamer
         self.running = running
-        self.tx_buffer_size = self.tx_streamer.get_max_num_samps() 
-    
+        self.tx_buffer_size = self.tx_streamer.get_max_num_samps()
+
+        # Upper bound on how far ahead of the device the host Tx buffer can
+        # run: a timed (re)start must be scheduled beyond it
+        queue_depth_s = TX_NUM_SEND_FRAMES * self.tx_buffer_size / self.samp_rate
+        self.restart_delay_s = max(TX_RESTART_DELAY_S, queue_depth_s + TX_RESTART_MARGIN_S)
+        self.restart_holdoff_s = self.restart_delay_s + TX_RESTART_HOLDOFF_EXTRA_S
+
     def _generate_tx_waveforms(self):
         '''
         Generate sine waves for each Tx channel, using as minimum a buffer size as possible.
@@ -101,11 +112,17 @@ class TransmitWorker(QThread):
         md.end_of_burst = True
         self.tx_streamer.send(np.zeros((len(self.tx_channels), 1), dtype=np.complex64), md)
 
-    def run(self): 
+    def run(self):
         self.logEvent.emit('debug', 'Transmission Started')
+        async_md = uhd.types.TXAsyncMetadata()
+        # Discard async messages left by whoever used this streamer before
+        # (e.g. the calibration episode) - they are not this burst's underflows
+        stale_underflows, stale_errors = drain_tx_async_msgs(self.tx_streamer, async_md)
+        if stale_underflows or stale_errors:
+            self.logEvent.emit('debug', f'Tx: discarded {stale_underflows} stale underflow / {stale_errors} error message(s)')
+
         tx_metadata, _, pos = self._begin_burst(INIT_DELAY)
 
-        async_md = uhd.types.TXAsyncMetadata()
         underflows = 0
         last_report = time.monotonic()
         last_restart = -math.inf
@@ -140,14 +157,14 @@ class TransmitWorker(QThread):
             new_underflows, errors = drain_tx_async_msgs(self.tx_streamer, async_md)
             underflows += new_underflows
             now = time.monotonic()
-            in_holdoff = now - last_restart < TX_RESTART_HOLDOFF_S
+            in_holdoff = now - last_restart < self.restart_holdoff_s
             if stalled or errors or (new_underflows and not in_holdoff):
                 # The device carries on with the next queued samples after an
                 # underflow, which shifts the tone phase by 2*pi*f_IF*gap for
                 # the rest of the recording. End the burst and restart it at a
                 # timed, phase-locked position instead.
                 self._end_burst()
-                tx_metadata, n, pos = self._begin_burst(TX_RESTART_DELAY_S)
+                tx_metadata, n, pos = self._begin_burst(self.restart_delay_s)
                 last_restart = now
                 cause = f'{new_underflows} underflow(s)' if new_underflows else ('stalled send' if stalled else f'{errors} late/sequence error(s)')
                 self.logEvent.emit('warning', f'Tx restarted after {cause}; resumes in phase at device time {n / self.samp_rate:.3f} s')
@@ -161,8 +178,16 @@ class TransmitWorker(QThread):
                 underflows = 0
                 last_report = now
         
-        # End transmission
+        # End transmission, and wait until the device has actually played out
+        # what is still queued - otherwise the next user of this streamer (the
+        # end calibration episode) would schedule its timed start on top of it
         self._end_burst()
+        final_underflows, final_errors, acked = wait_burst_ack(
+            self.tx_streamer, async_md, TX_BURST_ACK_TIMEOUT_S, num_channels=len(self.tx_channels))
+        if not acked:
+            self.logEvent.emit('debug', f'Tx: no burst ACK within {TX_BURST_ACK_TIMEOUT_S:.1f} s of stopping')
+        if final_underflows or final_errors:
+            self.logEvent.emit('warning', f'Tx: {final_underflows} underflow(s) / {final_errors} error(s) while stopping')
         self.logEvent.emit('debug', 'Transmission Stopped')
     
     def stop(self):
